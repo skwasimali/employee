@@ -21,11 +21,11 @@
     .btn-primary { background: #16a34a; color: #fff; }
     .btn-danger { background: #dc2626; color: #fff; }
     .btn-blue { background: #2563eb; color: #fff; }
-    .btn-sm { padding: 6px 10px; font-size: 0.85rem; margin: 0 4px 0 0; width: auto; }
+    .btn-sm { padding: 6px 10px; font-size: 0.85rem; margin: 0 4px 0 0; width: auto; display: inline-block; text-decoration: none; }
     .status-box { margin-top: 16px; padding: 14px; border-radius: 8px; background: #ecfdf5; border: 1px solid #6ee7b7; color: #065f46; }
     .status-dot { display: inline-block; width: 10px; height: 10px; background: #16a34a; border-radius: 50%; margin-right: 8px; animation: pulse 1.2s infinite; }
     @keyframes pulse { 0% { opacity: 1; } 50% { opacity: 0.3; } 100% { opacity: 1; } }
-    #map { height: 420px; width: 100%; border-radius: 8px; margin-bottom: 16px; }
+    #map { height: 460px; width: 100%; border-radius: 8px; margin-bottom: 16px; }
     table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
     th, td { text-align: left; padding: 10px; border-bottom: 1px solid #e2e8f0; }
     th { background: #f8fafc; }
@@ -53,7 +53,7 @@
     <input type="text" id="busNumber" placeholder="e.g. WB-41-A-1234" required />
 
     <label for="driverName">Full Name *</label>
-    <input type="text" id="driverName" placeholder="Enter Employee name" required />
+    <input type="text" id="driverName" placeholder="Enter driver name" required />
 
     <label for="mobileNumber">Mobile Number *</label>
     <input type="tel" id="mobileNumber" placeholder="10-digit mobile number" maxlength="10" required />
@@ -277,8 +277,32 @@
 
     if (!map) {
       map = L.map("map").setView([23.0, 87.8], 8);
-      L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+
+      const googleHybrid = L.tileLayer("https://mt1.google.com/vt/lyrs=y&x={x}&y={y}&z={z}", {
+        maxZoom: 20,
+        attribution: "© Google"
+      });
+      const googleStreets = L.tileLayer("https://mt1.google.com/vt/lyrs=m&x={x}&y={y}&z={z}", {
+        maxZoom: 20,
+        attribution: "© Google"
+      });
+      const googleSatellite = L.tileLayer("https://mt1.google.com/vt/lyrs=s&x={x}&y={y}&z={z}", {
+        maxZoom: 20,
+        attribution: "© Google"
+      });
+      const osm = L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
         attribution: "© OpenStreetMap contributors"
+      });
+
+      // Default: Satellite imagery + road names
+      googleHybrid.addTo(map);
+
+      // Layer switcher in top-right corner
+      L.control.layers({
+        "Google Hybrid (Satellite + Roads)": googleHybrid,
+        "Google Road Map": googleStreets,
+        "Google Satellite Only": googleSatellite,
+        "OpenStreetMap": osm
       }).addTo(map);
     } else {
       setTimeout(() => map.invalidateSize(), 200);
@@ -304,7 +328,7 @@
         const hasCoords = typeof b.lat === "number" && typeof b.lng === "number";
         if (hasCoords) {
           const marker = L.marker([b.lat, b.lng]).addTo(map)
-            .bindPopup(`<b>${b.busNumber}</b><br>${b.name}<br>${b.mobile}<br>Status: ${b.status}`);
+            .bindPopup(`<b>${b.busNumber}</b><br>${b.name}<br>${b.mobile}<br>Status: ${b.status}<br><a href="https://www.google.com/maps?q=${b.lat},${b.lng}" target="_blank">Open in Google Maps</a>`);
           markers[b.mobile] = marker;
         }
         const badge = b.status === "ONLINE" ? "badge-on" : "badge-off";
@@ -320,6 +344,7 @@
             <td>${timeStr}</td>
             <td>
               ${hasCoords ? `<button class="btn btn-blue btn-sm" onclick="focusBus('${b.mobile}')">Focus</button>` : ""}
+              ${hasCoords ? `<a class="btn btn-primary btn-sm" href="https://www.google.com/maps?q=${b.lat},${b.lng}" target="_blank">Open Maps</a>` : ""}
               <button class="btn btn-danger btn-sm" onclick="removeBus('${b.mobile}')">Remove</button>
             </td>
           </tr>`;
@@ -333,7 +358,7 @@
   window.focusBus = (mobile) => {
     const marker = markers[mobile];
     if (marker) {
-      map.setView(marker.getLatLng(), 15);
+      map.setView(marker.getLatLng(), 16);
       marker.openPopup();
     }
   };
