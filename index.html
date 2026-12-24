@@ -98,7 +98,7 @@
               <th>Name</th>
               <th>Mobile</th>
               <th>Status</th>
-              <th>Coordinates</th>
+              <th>Present Location</th>
               <th>Last Updated</th>
               <th>Actions</th>
             </tr>
@@ -137,16 +137,83 @@
   const app = initializeApp(firebaseConfig);
   const db = getFirestore(app);
 
-  // Admin Credentials (change these before sharing widely)
+  // Admin Credentials
   const ADMIN_ID = "admin";
   const ADMIN_PASS = "admin123";
 
   let watchId = null;
+  let timerWorker = null;
   let wakeLock = null;
-  let activeMobile = null;
+  let isTracking = false;
+  let activeDriver = null; // { busNumber, name, mobile }
   let map = null;
   let markers = {};
   let unsubscribeBuses = null;
+
+  const geoOptions = { enableHighAccuracy: true, maximumAge: 0, timeout: 15000 };
+
+  // Inline Web Worker so background-tab throttling doesn't freeze the 5s heartbeat
+  function createHeartbeatWorker(intervalMs = 5000) {
+    const code = `
+      let id = null;
+      self.onmessage = (e) => {
+        if (e.data === 'start') {
+          if (id) clearInterval(id);
+          id = setInterval(() => self.postMessage('tick'), ${intervalMs});
+        } else if (e.data === 'stop') {
+          if (id) { clearInterval(id); id = null; }
+        }
+      };
+    `;
+    const blob = new Blob([code], { type: "application/javascript" });
+    return new Worker(URL.createObjectURL(blob));
+  }
+
+  async function requestWakeLock() {
+    if ("wakeLock" in navigator && !wakeLock) {
+      try {
+        wakeLock = await navigator.wakeLock.request("screen");
+        wakeLock.addEventListener("release", () => { wakeLock = null; });
+      } catch (_) {}
+    }
+  }
+
+  async function pushLocation(lat, lng, accuracy = null) {
+    if (!activeDriver) return;
+    const { busNumber, name, mobile } = activeDriver;
+    document.getElementById("coordsText").textContent =
+      `Lat: ${lat.toFixed(6)}, Lng: ${lng.toFixed(6)} | Acc: ${accuracy ? Math.round(accuracy) + "m" : "-"} | Updated: ${new Date().toLocaleTimeString()}`;
+
+    try {
+      await setDoc(doc(db, "buses", mobile), {
+        busNumber,
+        name,
+        mobile,
+        status: "ONLINE",
+        lat,
+        lng,
+        updatedAt: Date.now()
+      }, { merge: true });
+    } catch (_) {}
+  }
+
+  function fetchCurrentFix() {
+    if (!isTracking || !navigator.geolocation) return;
+    navigator.geolocation.getCurrentPosition(
+      (pos) => pushLocation(pos.coords.latitude, pos.coords.longitude, pos.coords.accuracy),
+      () => {},
+      geoOptions
+    );
+  }
+
+  // Trigger an immediate GPS update whenever the driver switches tabs or returns
+  document.addEventListener("visibilitychange", () => {
+    if (!isTracking) return;
+    fetchCurrentFix();
+    if (document.visibilityState === "visible") {
+      requestWakeLock();
+    }
+  });
 
   window.switchTab = (tab) => {
     document.getElementById("tabDriver").classList.toggle("active", tab === "driver");
@@ -184,7 +251,8 @@
       return;
     }
 
-    activeMobile = mobile;
+    activeDriver = { busNumber, name, mobile };
+    isTracking = true;
 
     try {
       await setDoc(doc(db, "buses", mobile), {
@@ -192,58 +260,44 @@
         name,
         mobile,
         status: "ONLINE",
-        lat: null,
-        lng: null,
         updatedAt: Date.now()
       }, { merge: true });
     } catch (e) {
+      isTracking = false;
       errEl.textContent = "Firebase save error: " + e.message;
       return;
     }
 
-    if ("wakeLock" in navigator) {
-      try { wakeLock = await navigator.wakeLock.request("screen"); } catch (_) {}
-    }
+    await requestWakeLock();
 
     document.getElementById("startBtn").classList.add("hidden");
     document.getElementById("stopBtn").classList.remove("hidden");
     document.getElementById("trackingStatus").classList.remove("hidden");
 
+    // 1. Continuous OS-level GPS watch
     watchId = navigator.geolocation.watchPosition(
-      async (pos) => {
-        const lat = pos.coords.latitude;
-        const lng = pos.coords.longitude;
-        document.getElementById("coordsText").textContent =
-          `Lat: ${lat.toFixed(6)}, Lng: ${lng.toFixed(6)} | Updated: ${new Date().toLocaleTimeString()}`;
-
-        await setDoc(doc(db, "buses", mobile), {
-          busNumber,
-          name,
-          mobile,
-          status: "ONLINE",
-          lat,
-          lng,
-          updatedAt: Date.now()
-        }, { merge: true });
-      },
+      (pos) => pushLocation(pos.coords.latitude, pos.coords.longitude, pos.coords.accuracy),
       (error) => {
-        errEl.textContent = "Location error: " + error.message + " (Please allow location permission).";
+        errEl.textContent = "Location error: " + error.message + " (Turn on GPS & allow Precise location).";
       },
-      { enableHighAccuracy: true, maximumAge: 0, timeout: 15000 }
+      geoOptions
     );
+
+    // 2. Unthrottled Web Worker heartbeat every 5 seconds
+    if (timerWorker) timerWorker.terminate();
+    timerWorker = createHeartbeatWorker(5000);
+    timerWorker.onmessage = () => fetchCurrentFix();
+    timerWorker.postMessage("start");
   };
 
   window.stopTracking = async () => {
-    if (watchId !== null) {
-      navigator.geolocation.clearWatch(watchId);
-      watchId = null;
-    }
-    if (wakeLock) {
-      try { await wakeLock.release(); } catch (_) {}
-      wakeLock = null;
-    }
-    if (activeMobile) {
-      await setDoc(doc(db, "buses", activeMobile), {
+    isTracking = false;
+    if (watchId !== null) { navigator.geolocation.clearWatch(watchId); watchId = null; }
+    if (timerWorker) { timerWorker.postMessage("stop"); timerWorker.terminate(); timerWorker = null; }
+    if (wakeLock) { try { await wakeLock.release(); } catch (_) {} wakeLock = null; }
+
+    if (activeDriver) {
+      await setDoc(doc(db, "buses", activeDriver.mobile), {
         status: "OFFLINE",
         updatedAt: Date.now()
       }, { merge: true });
@@ -294,10 +348,7 @@
         attribution: "© OpenStreetMap contributors"
       });
 
-      // Default: Satellite imagery + road names
       googleHybrid.addTo(map);
-
-      // Layer switcher in top-right corner
       L.control.layers({
         "Google Hybrid (Satellite + Roads)": googleHybrid,
         "Google Road Map": googleStreets,
@@ -316,8 +367,14 @@
 
       document.getElementById("busCount").textContent = list.length;
 
-      Object.values(markers).forEach((m) => map.removeLayer(m));
-      markers = {};
+      const activeIds = new Set(list.map((b) => b.mobile));
+
+      Object.keys(markers).forEach((id) => {
+        if (!activeIds.has(id)) {
+          map.removeLayer(markers[id]);
+          delete markers[id];
+        }
+      });
 
       if (list.length === 0) {
         tbody.innerHTML = '<tr><td colspan="7" style="text-align:center; color:#64748b;">No registered devices yet.</td></tr>';
@@ -327,10 +384,15 @@
       tbody.innerHTML = list.map((b) => {
         const hasCoords = typeof b.lat === "number" && typeof b.lng === "number";
         if (hasCoords) {
-          const marker = L.marker([b.lat, b.lng]).addTo(map)
-            .bindPopup(`<b>${b.busNumber}</b><br>${b.name}<br>${b.mobile}<br>Status: ${b.status}<br><a href="https://www.google.com/maps?q=${b.lat},${b.lng}" target="_blank">Open in Google Maps</a>`);
-          markers[b.mobile] = marker;
+          const popupHtml = `<b>${b.busNumber}</b><br>${b.name}<br>${b.mobile}<br>Status: ${b.status}<br><a href="https://www.google.com/maps?q=${b.lat},${b.lng}" target="_blank">Open in Google Maps</a>`;
+
+          if (markers[b.mobile]) {
+            markers[b.mobile].setLatLng([b.lat, b.lng]).setPopupContent(popupHtml);
+          } else {
+            markers[b.mobile] = L.marker([b.lat, b.lng]).addTo(map).bindPopup(popupHtml);
+          }
         }
+
         const badge = b.status === "ONLINE" ? "badge-on" : "badge-off";
         const coordsStr = hasCoords ? `${b.lat.toFixed(5)}, ${b.lng.toFixed(5)}` : "Pending GPS...";
         const timeStr = b.updatedAt ? new Date(b.updatedAt).toLocaleTimeString() : "-";
