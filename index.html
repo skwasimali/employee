@@ -26,10 +26,12 @@
     .status-dot { display: inline-block; width: 10px; height: 10px; background: #16a34a; border-radius: 50%; margin-right: 8px; animation: pulse 1.2s infinite; }
     @keyframes pulse { 0% { opacity: 1; } 50% { opacity: 0.3; } 100% { opacity: 1; } }
     #map { height: 460px; width: 100%; border-radius: 8px; margin-bottom: 16px; }
+    .dashboard-header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 12px; }
+    .live-clock { font-size: 0.95rem; font-weight: 600; color: #0f172a; background: #e2e8f0; padding: 6px 12px; border-radius: 6px; }
     table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
     th, td { text-align: left; padding: 10px; border-bottom: 1px solid #e2e8f0; }
     th { background: #f8fafc; }
-    .badge { padding: 3px 8px; border-radius: 12px; font-size: 0.78rem; font-weight: 700; }
+    .badge { padding: 3px 8px; border-radius: 12px; font-size: 0.78rem; font-weight: 700; white-space: nowrap; }
     .badge-on { background: #dcfce7; color: #166534; }
     .badge-off { background: #fee2e2; color: #991b1b; }
     .error-msg { color: #dc2626; margin-top: 10px; font-size: 0.9rem; font-weight: 600; }
@@ -83,9 +85,12 @@
   <!-- ADMIN DASHBOARD -->
   <div id="adminDashboardView" class="hidden">
     <div class="card">
-      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
+      <div class="dashboard-header">
         <h2 style="margin:0;">Live Employee Locations (<span id="employeeCount">0</span>)</h2>
-        <button class="btn btn-danger btn-sm" onclick="adminLogout()">Logout</button>
+        <div style="display:flex; align-items:center; gap:10px;">
+          <span id="liveClock" class="live-clock">Present Time: --:--:--</span>
+          <button class="btn btn-danger btn-sm" onclick="adminLogout()">Logout</button>
+        </div>
       </div>
       <div id="map"></div>
       <div style="overflow-x:auto;">
@@ -95,8 +100,8 @@
               <th>Employee Name</th>
               <th>Mobile</th>
               <th>Status</th>
-              <th>Coordinates</th>
-              <th>Last Updated</th>
+              <th>Present Location</th>
+              <th>Last Ping</th>
               <th>Actions</th>
             </tr>
           </thead>
@@ -139,11 +144,91 @@
   const ADMIN_PASS = "admin123";
 
   let watchId = null;
+  let timerWorker = null;
   let wakeLock = null;
-  let activeMobile = null;
+  let isTracking = false;
+  let activeEmployee = null; // { name, mobile }
   let map = null;
   let markers = {};
   let unsubscribeEmployees = null;
+  let liveClockInterval = null;
+  let latestEmployeeList = [];
+
+  const errEl = document.getElementById("employeeError");
+
+  // Inline Web Worker so background-tab throttling doesn't freeze the 5s heartbeat
+  function createHeartbeatWorker(intervalMs = 5000) {
+    const code = `
+      let id = null;
+      self.onmessage = (e) => {
+        if (e.data === 'start') {
+          if (id) clearInterval(id);
+          id = setInterval(() => self.postMessage('tick'), ${intervalMs});
+        } else if (e.data === 'stop') {
+          if (id) { clearInterval(id); id = null; }
+        }
+      };
+    `;
+    const blob = new Blob([code], { type: "application/javascript" });
+    return new Worker(URL.createObjectURL(blob));
+  }
+
+  async function requestWakeLock() {
+    if ("wakeLock" in navigator && !wakeLock) {
+      try {
+        wakeLock = await navigator.wakeLock.request("screen");
+        wakeLock.addEventListener("release", () => { wakeLock = null; });
+      } catch (_) {}
+    }
+  }
+
+  async function pushLocation(lat, lng, accuracy = null) {
+    if (!activeEmployee) return;
+    const { name, mobile } = activeEmployee;
+    document.getElementById("coordsText").textContent =
+      `Lat: ${lat.toFixed(6)}, Lng: ${lng.toFixed(6)} | Acc: ${accuracy ? Math.round(accuracy) + "m" : "-"} | Updated: ${new Date().toLocaleTimeString()}`;
+
+    try {
+      await setDoc(doc(db, "buses", mobile), {
+        name,
+        mobile,
+        status: "ONLINE",
+        lat,
+        lng,
+        updatedAt: Date.now()
+      }, { merge: true });
+      errEl.textContent = "";
+    } catch (e) {
+      errEl.textContent = "Firebase write error: " + e.message;
+    }
+  }
+
+  function fetchCurrentFix() {
+    if (!isTracking || !navigator.geolocation) return;
+    navigator.geolocation.getCurrentPosition(
+      (pos) => pushLocation(pos.coords.latitude, pos.coords.longitude, pos.coords.accuracy),
+      () => {
+        // Fallback to network/cell-tower location if high-accuracy GPS times out indoors
+        navigator.geolocation.getCurrentPosition(
+          (pos) => pushLocation(pos.coords.latitude, pos.coords.longitude, pos.coords.accuracy),
+          (fallbackErr) => {
+            errEl.textContent = "GPS error: " + fallbackErr.message;
+          },
+          { enableHighAccuracy: false, maximumAge: 10000, timeout: 10000 }
+        );
+      },
+      { enableHighAccuracy: true, maximumAge: 0, timeout: 10000 }
+    );
+  }
+
+  // Trigger an immediate GPS update whenever the user switches tabs or returns
+  document.addEventListener("visibilitychange", () => {
+    if (!isTracking) return;
+    fetchCurrentFix();
+    if (document.visibilityState === "visible") {
+      requestWakeLock();
+    }
+  });
 
   window.switchTab = (tab) => {
     document.getElementById("tabEmployee").classList.toggle("active", tab === "employee");
@@ -167,7 +252,6 @@
   window.startTracking = async () => {
     const name = document.getElementById("employeeName").value.trim();
     const mobile = document.getElementById("mobileNumber").value.trim();
-    const errEl = document.getElementById("employeeError");
     errEl.textContent = "";
 
     if (!name || !/^\d{10}$/.test(mobile)) {
@@ -180,64 +264,52 @@
       return;
     }
 
-    activeMobile = mobile;
+    activeEmployee = { name, mobile };
+    isTracking = true;
 
     try {
       await setDoc(doc(db, "buses", mobile), {
         name,
         mobile,
         status: "ONLINE",
-        lat: null,
-        lng: null,
         updatedAt: Date.now()
       }, { merge: true });
     } catch (e) {
+      isTracking = false;
       errEl.textContent = "Firebase save error: " + e.message;
       return;
     }
 
-    if ("wakeLock" in navigator) {
-      try { wakeLock = await navigator.wakeLock.request("screen"); } catch (_) {}
-    }
+    await requestWakeLock();
 
     document.getElementById("startBtn").classList.add("hidden");
     document.getElementById("stopBtn").classList.remove("hidden");
     document.getElementById("trackingStatus").classList.remove("hidden");
 
+    // 1. Continuous OS-level GPS watch
     watchId = navigator.geolocation.watchPosition(
-      async (pos) => {
-        const lat = pos.coords.latitude;
-        const lng = pos.coords.longitude;
-        document.getElementById("coordsText").textContent =
-          `Lat: ${lat.toFixed(6)}, Lng: ${lng.toFixed(6)} | Updated: ${new Date().toLocaleTimeString()}`;
-
-        await setDoc(doc(db, "buses", mobile), {
-          name,
-          mobile,
-          status: "ONLINE",
-          lat,
-          lng,
-          updatedAt: Date.now()
-        }, { merge: true });
-      },
+      (pos) => pushLocation(pos.coords.latitude, pos.coords.longitude, pos.coords.accuracy),
       (error) => {
-        errEl.textContent = "Location error: " + error.message + " (Please allow location permission).";
+        errEl.textContent = "Location error: " + error.message + " (Turn on GPS & allow Precise location).";
       },
       { enableHighAccuracy: true, maximumAge: 0, timeout: 15000 }
     );
+
+    // 2. Unthrottled Web Worker heartbeat every 5 seconds
+    if (timerWorker) timerWorker.terminate();
+    timerWorker = createHeartbeatWorker(5000);
+    timerWorker.onmessage = () => fetchCurrentFix();
+    timerWorker.postMessage("start");
   };
 
   window.stopTracking = async () => {
-    if (watchId !== null) {
-      navigator.geolocation.clearWatch(watchId);
-      watchId = null;
-    }
-    if (wakeLock) {
-      try { await wakeLock.release(); } catch (_) {}
-      wakeLock = null;
-    }
-    if (activeMobile) {
-      await setDoc(doc(db, "buses", activeMobile), {
+    isTracking = false;
+    if (watchId !== null) { navigator.geolocation.clearWatch(watchId); watchId = null; }
+    if (timerWorker) { timerWorker.postMessage("stop"); timerWorker.terminate(); timerWorker = null; }
+    if (wakeLock) { try { await wakeLock.release(); } catch (_) {} wakeLock = null; }
+
+    if (activeEmployee) {
+      await setDoc(doc(db, "buses", activeEmployee.mobile), {
         status: "OFFLINE",
         updatedAt: Date.now()
       }, { merge: true });
@@ -262,15 +334,78 @@
   window.adminLogout = () => {
     sessionStorage.removeItem("adminLoggedIn");
     if (unsubscribeEmployees) { unsubscribeEmployees(); unsubscribeEmployees = null; }
+    if (liveClockInterval) { clearInterval(liveClockInterval); liveClockInterval = null; }
     switchTab("admin");
   };
+
+  function renderEmployeeTable(list) {
+    const tbody = document.getElementById("employeeTableBody");
+    const now = Date.now();
+    document.getElementById("employeeCount").textContent = list.length;
+
+    const activeIds = new Set(list.map((b) => b.mobile));
+    Object.keys(markers).forEach((id) => {
+      if (!activeIds.has(id)) {
+        map.removeLayer(markers[id]);
+        delete markers[id];
+      }
+    });
+
+    if (list.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="6" style="text-align:center; color:#64748b;">No registered devices yet.</td></tr>';
+      return;
+    }
+
+    tbody.innerHTML = list.map((b) => {
+      const hasCoords = typeof b.lat === "number" && typeof b.lng === "number";
+      const ageSec = b.updatedAt ? Math.max(0, Math.floor((now - b.updatedAt) / 1000)) : 999999;
+
+      // Only treat as LIVE NOW if the phone sent an update within the last 30 seconds
+      const isLiveNow = b.status === "ONLINE" && ageSec <= 30;
+      const statusLabel = isLiveNow ? "LIVE NOW" : "OFFLINE (Stale)";
+      const badge = isLiveNow ? "badge-on" : "badge-off";
+
+      const ageText = ageSec < 60
+        ? `${ageSec}s ago`
+        : ageSec < 3600
+          ? `${Math.floor(ageSec / 60)}m ago`
+          : `${Math.floor(ageSec / 3600)}h ago`;
+
+      if (hasCoords) {
+        const popupHtml = `<b>${b.name}</b><br>${b.mobile}<br>Status: <b>${statusLabel}</b><br>Last ping: ${ageText}<br><a href="https://www.google.com/maps?q=${b.lat},${b.lng}" target="_blank">Open in Google Maps</a>`;
+
+        if (markers[b.mobile]) {
+          markers[b.mobile].setLatLng([b.lat, b.lng]).setPopupContent(popupHtml);
+        } else {
+          markers[b.mobile] = L.marker([b.lat, b.lng]).addTo(map).bindPopup(popupHtml);
+        }
+      }
+
+      const coordsStr = hasCoords ? `${b.lat.toFixed(5)}, ${b.lng.toFixed(5)}` : "Pending GPS...";
+      const timeStr = b.updatedAt ? `${new Date(b.updatedAt).toLocaleTimeString()} (${ageText})` : "-";
+
+      return `
+        <tr>
+          <td><strong>${b.name}</strong></td>
+          <td>${b.mobile}</td>
+          <td><span class="badge ${badge}">${statusLabel}</span></td>
+          <td>${coordsStr}</td>
+          <td>${timeStr}</td>
+          <td>
+            ${hasCoords ? `<button class="btn btn-blue btn-sm" onclick="focusEmployee('${b.mobile}')">Focus</button>` : ""}
+            ${hasCoords ? `<a class="btn btn-primary btn-sm" href="https://www.google.com/maps?q=${b.lat},${b.lng}" target="_blank">Open Maps</a>` : ""}
+            <button class="btn btn-danger btn-sm" onclick="removeEmployee('${b.mobile}')">Remove</button>
+          </td>
+        </tr>`;
+    }).join("");
+  }
 
   function showDashboard() {
     document.getElementById("adminLoginView").classList.add("hidden");
     document.getElementById("adminDashboardView").classList.remove("hidden");
 
     if (!map) {
-      map = L.map("map").setView([23.0, 87.8], 8);
+      map = L.map("map").setView([23.09, 87.78], 13);
 
       const googleHybrid = L.tileLayer("https://mt1.google.com/vt/lyrs=y&x={x}&y={y}&z={z}", {
         maxZoom: 20,
@@ -289,7 +424,6 @@
       });
 
       googleHybrid.addTo(map);
-
       L.control.layers({
         "Google Hybrid (Satellite + Roads)": googleHybrid,
         "Google Road Map": googleStreets,
@@ -300,46 +434,18 @@
       setTimeout(() => map.invalidateSize(), 200);
     }
 
+    if (liveClockInterval) clearInterval(liveClockInterval);
+    liveClockInterval = setInterval(() => {
+      document.getElementById("liveClock").textContent =
+        "Present Time: " + new Date().toLocaleTimeString();
+      if (latestEmployeeList.length > 0) renderEmployeeTable(latestEmployeeList);
+    }, 1000);
+
     if (unsubscribeEmployees) unsubscribeEmployees();
     unsubscribeEmployees = onSnapshot(collection(db, "buses"), (snapshot) => {
-      const tbody = document.getElementById("employeeTableBody");
-      const list = [];
-      snapshot.forEach((docSnap) => list.push(docSnap.data()));
-
-      document.getElementById("employeeCount").textContent = list.length;
-
-      Object.values(markers).forEach((m) => map.removeLayer(m));
-      markers = {};
-
-      if (list.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="6" style="text-align:center; color:#64748b;">No registered devices yet.</td></tr>';
-        return;
-      }
-
-      tbody.innerHTML = list.map((emp) => {
-        const hasCoords = typeof emp.lat === "number" && typeof emp.lng === "number";
-        if (hasCoords) {
-          const marker = L.marker([emp.lat, emp.lng]).addTo(map)
-            .bindPopup(`<b>${emp.name}</b><br>${emp.mobile}<br>Status: ${emp.status}<br><a href="https://www.google.com/maps?q=${emp.lat},${emp.lng}" target="_blank">Open in Google Maps</a>`);
-          markers[emp.mobile] = marker;
-        }
-        const badge = emp.status === "ONLINE" ? "badge-on" : "badge-off";
-        const coordsStr = hasCoords ? `${emp.lat.toFixed(5)}, ${emp.lng.toFixed(5)}` : "Pending GPS...";
-        const timeStr = emp.updatedAt ? new Date(emp.updatedAt).toLocaleTimeString() : "-";
-        return `
-          <tr>
-            <td><strong>${emp.name}</strong></td>
-            <td>${emp.mobile}</td>
-            <td><span class="badge ${badge}">${emp.status}</span></td>
-            <td>${coordsStr}</td>
-            <td>${timeStr}</td>
-            <td>
-              ${hasCoords ? `<button class="btn btn-blue btn-sm" onclick="focusEmployee('${emp.mobile}')">Focus</button>` : ""}
-              ${hasCoords ? `<a class="btn btn-primary btn-sm" href="https://www.google.com/maps?q=${emp.lat},${emp.lng}" target="_blank">Open Maps</a>` : ""}
-              <button class="btn btn-danger btn-sm" onclick="removeEmployee('${emp.mobile}')">Remove</button>
-            </td>
-          </tr>`;
-      }).join("");
+      latestEmployeeList = [];
+      snapshot.forEach((docSnap) => latestEmployeeList.push(docSnap.data()));
+      renderEmployeeTable(latestEmployeeList);
     }, (error) => {
       document.getElementById("employeeTableBody").innerHTML =
         `<tr><td colspan="6" style="color:#dc2626; font-weight:600;">Firestore error: ${error.message}</td></tr>`;
@@ -355,7 +461,7 @@
   };
 
   window.removeEmployee = async (mobile) => {
-    if (confirm("Remove this employee from the tracker?")) {
+    if (confirm("Remove this device from the tracker?")) {
       await deleteDoc(doc(db, "buses", mobile));
     }
   };
